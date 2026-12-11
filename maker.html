@@ -49,6 +49,10 @@ header{padding:30px 0 6px}
 h1{font-size:clamp(26px,5vw,40px);font-weight:900;margin:0;line-height:1.25;letter-spacing:.01em}
 h1.nico{color:var(--accent)}
 .lead{color:var(--ink-2);font-size:14px;margin:8px 0 0;max-width:44em}
+.autosave-status{display:flex;align-items:center;gap:7px;color:var(--ink-2);font-size:13px;font-weight:500;margin:10px 0 0}
+.autosave-status::before{content:"";width:8px;height:8px;border-radius:50%;background:#2f9e44;flex:0 0 auto}
+.autosave-status.is-error::before{background:var(--accent)}
+.autosave-status.is-off::before{background:var(--ink-3)}
 .progress-box{background:var(--surface);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);padding:10px 16px;min-width:210px}
 .progress-num{font-family:"Archivo","Noto Sans JP",sans-serif;font-weight:900;font-size:22px;line-height:1.15}
 .progress-num small{font-size:13px;color:var(--ink-3);font-weight:700}
@@ -222,7 +226,8 @@ body{background:#fff}
 <div class="head-row">
 <div>
 <h1><span class="nico">ニコニコ動画</span> ティアメーカー</h1>
-<p class="lead">最初はBB先輩シリーズ全20本が「未配置」に入っています。カードをドラッグするか、カードを選んで行き先のティアをタップして、自分だけのティアリストを作ってください。</p>
+<p class="lead">最初はBB先輩シリーズ全20本が「未配置」に入っています。カードをドラッグするか、カードを選んで行き先のティアをタップして、自分だけのティアリストを作ってください。変更は自動保存されるので、同じブラウザで開き直せば続きから作れます。</p>
+<p class="autosave-status" id="autosave-status" role="status">自動保存：確認中…</p>
 </div>
 <div class="progress-box" aria-live="polite">
 <div class="progress-num"><span id="ranked-count">0</span><small> / <span id="total-count">0</span> 本 配置済み</small></div>
@@ -271,6 +276,7 @@ body{background:#fff}
 <button type="button" class="btn btn-small" data-reset="unrank">全て未配置へ戻す</button>
 <button type="button" class="btn btn-small" data-reset="preset">BB先輩シリーズ20本に戻す</button>
 <button type="button" class="btn btn-small" data-reset="empty">空にする</button>
+<button type="button" class="btn btn-small" id="clear-autosave">自動保存データを削除して初期状態に戻す</button>
 </div>
 </details>
 <p class="notice" id="notice" role="status" aria-live="polite"></p>
@@ -318,7 +324,7 @@ body{background:#fff}
 
 <section class="panel" aria-labelledby="export-heading">
 <h2 id="export-heading">保存・出力</h2>
-<p class="sub">作ったティアリストは、画像・テキスト・JSON・単体HTMLで保存できます。ページを閉じる前にどれかで保存してください。単体HTMLは、そのまま友達に送って続きを編集してもらえるファイルです。</p>
+<p class="sub">変更はこの端末のこのブラウザに自動保存されます。友達に送る・別の端末で開く・バックアップを残すときは、画像・テキスト・JSON・単体HTMLで保存してください。単体HTMLは、そのまま友達に送って続きを編集してもらえるファイルです。</p>
 <div style="margin-bottom:12px">
 <label class="field-label" for="list-title">リスト名（出力に使われます）</label>
 <input type="text" id="list-title" value="BB先輩シリーズ ティアリスト" autocomplete="off" />
@@ -440,11 +446,100 @@ videos: videos
 };
 }
 
+/* 自動保存: この端末のこのブラウザ（localStorage）にだけ保存する。
+   単体HTMLとして書き出したファイルごとに保存先を分け、別のリストの
+   自動保存で上書きされないように、初期状態の指紋をキーに含める。 */
+var rawInitial = null;
+var initialFingerprint = "preset-v1";
+var restoredFromAutosave = false;
+var lastSavedAt = null;
+var autosaveAvailable = true;
+var saveTimer = null;
+var savePending = false;
+
+function hashText(text){
+var h = 5381;
+for(var i = 0; i < text.length; i++) h = ((h << 5) + h + text.charCodeAt(i)) >>> 0;
+return h.toString(36);
+}
+function storageKey(){ return "niconico-tier-maker:v1:" + initialFingerprint;}
+function getStorage(){
+try { return window.localStorage; } catch(e) { return null;}
+}
+function setAutosaveStatus(message, kind){
+var el = document.getElementById("autosave-status");
+if(!el) return;
+el.textContent = message;
+el.className = "autosave-status" + (kind? " is-" + kind: "");
+}
+function formatSavedTime(ts){
 try {
-var initial = JSON.parse(document.getElementById("initial-state").textContent || "null");
-var restored = sanitizeState(initial);
+return new Date(ts).toLocaleTimeString("ja-JP", {hour:"2-digit", minute:"2-digit", second:"2-digit"});
+} catch(e) { return "";}
+}
+function saveNow(){
+savePending = false;
+if(saveTimer){ clearTimeout(saveTimer); saveTimer = null;}
+var storage = getStorage();
+if(!storage){
+autosaveAvailable = false;
+setAutosaveStatus("自動保存：この環境では使えません。閉じる前に下の「保存・出力」を使ってください", "off");
+return;
+}
+try {
+var payload = {
+version: 1,
+fingerprint: initialFingerprint,
+savedAt: Date.now(),
+state: exportState()
+};
+storage.setItem(storageKey(), JSON.stringify(payload));
+lastSavedAt = payload.savedAt;
+autosaveAvailable = true;
+setAutosaveStatus("自動保存済み（" + formatSavedTime(lastSavedAt) + "）— 同じ端末・同じブラウザで開き直すと続きから再開できます");
+} catch(e) {
+autosaveAvailable = false;
+setAutosaveStatus("自動保存に失敗しました。閉じる前にJSONや単体HTMLで保存してください", "error");
+}
+}
+function scheduleSave(){
+savePending = true;
+clearTimeout(saveTimer);
+saveTimer = setTimeout(saveNow, 250);
+}
+function flushSave(){ if(savePending) saveNow();}
+document.addEventListener("visibilitychange", function(){
+if(document.visibilityState === "hidden") flushSave();
+});
+window.addEventListener("pagehide", flushSave);
+
+try {
+var initialText = document.getElementById("initial-state").textContent || "null";
+rawInitial = JSON.parse(initialText);
+if(rawInitial) initialFingerprint = "list-" + hashText(initialText.trim());
+var restored = sanitizeState(rawInitial);
 if(restored) state = restored;
 } catch(e) { /* 初期状態が壊れていればプリセットを使う */}
+
+try {
+var storage = getStorage();
+if(!storage){
+autosaveAvailable = false;
+} else {
+var savedText = storage.getItem(storageKey());
+if(savedText){
+var payload = JSON.parse(savedText);
+if(payload && payload.fingerprint === initialFingerprint){
+var savedState = sanitizeState(payload.state);
+if(savedState){
+state = savedState;
+restoredFromAutosave = true;
+lastSavedAt = payload.savedAt || null;
+}
+}
+}
+}
+} catch(e) { autosaveAvailable = false;}
 
 function findVideo(uid){
 for(var i=0;i<state.videos.length;i++) if(state.videos[i].uid === uid) return state.videos[i];
@@ -478,6 +573,7 @@ if(state.videos[m].tier === tier){ insertAt = m + 1; break;}
 }
 }
 state.videos.splice(insertAt, 0, video);
+scheduleSave();
 }
 
 function swapWithinTier(uid, dir){
@@ -491,6 +587,7 @@ var a = state.videos.indexOf(video);
 var b = state.videos.indexOf(other);
 state.videos[a] = other;
 state.videos[b] = video;
+scheduleSave();
 }
 
 function selectVideo(uid, focusCard){
@@ -789,6 +886,7 @@ input.value = "";
 titleInput.value = "";
 if(added) selectedUid = lastUid;
 render();
+if(added) scheduleSave();
 if(added && skipped) showNotice(added + "本を追加しました（" + skipped + "本は既にあるため除きました）。タイトルはカードを選んで編集できます。");
 else if(added) showNotice(added + "本を追加しました。タイトルはカードを選んで編集できます。");
 else showNotice("その動画は既に追加されています。", true);
@@ -809,6 +907,7 @@ var tmp = pool[i]; pool[i] = pool[j]; pool[j] = tmp;
 }
 positions.forEach(function(pos, i){ state.videos[pos] = pool[i];});
 render();
+scheduleSave();
 showNotice("未配置をシャッフルしました。");
 });
 document.getElementById("sort-pool").addEventListener("click", function(){
@@ -818,6 +917,7 @@ var pool = positions.map(function(i){ return state.videos[i];})
 .sort(function(a,b){ return a.title.localeCompare(b.title, "ja");});
 positions.forEach(function(pos, i){ state.videos[pos] = pool[i];});
 render();
+scheduleSave();
 showNotice("未配置をタイトル順に並べました。");
 });
 
@@ -862,7 +962,25 @@ state.videos = [];
 showNotice("空にしました。上の欄から動画を追加してください。");
 }
 render();
+scheduleSave();
 });
+});
+document.getElementById("clear-autosave").addEventListener("click", function(){
+if(!armConfirm("clear-autosave", this, "本当に削除？もう一度押す")) return;
+disarmConfirm();
+this.textContent = this.dataset.originalLabel || "自動保存データを削除して初期状態に戻す";
+savePending = false;
+clearTimeout(saveTimer);
+var storage = getStorage();
+if(storage){ try { storage.removeItem(storageKey());} catch(e) {} }
+selectedUid = null;
+var restored = sanitizeState(rawInitial);
+state = restored || {title:"BB先輩シリーズ ティアリスト", videos:presetVideos()};
+document.getElementById("list-title").value = state.title;
+document.getElementById("edit-panel").classList.remove("show");
+render();
+setAutosaveStatus("自動保存データを削除しました。次に変更すると、再び自動保存されます");
+showNotice("自動保存データを削除し、初期状態に戻しました。");
 });
 
 /* selected bar actions */
@@ -894,6 +1012,7 @@ state.videos = state.videos.filter(function(x){ return x.uid!== v.uid;});
 selectedUid = null;
 document.getElementById("edit-panel").classList.remove("show");
 render();
+scheduleSave();
 showNotice("「" + v.title + "」を削除しました。");
 });
 document.getElementById("selected-edit").addEventListener("click", function(){
@@ -916,11 +1035,13 @@ if(title) v.title = title;
 v.thumb = document.getElementById("edit-thumb").value.trim();
 document.getElementById("edit-panel").classList.remove("show");
 render();
+scheduleSave();
 showNotice("保存しました。");
 });
 
 document.getElementById("list-title").addEventListener("input", function(e){
 state.title = e.target.value;
+scheduleSave();
 });
 
 /* export helpers */
@@ -1000,6 +1121,7 @@ state = restored;
 selectedUid = null;
 document.getElementById("list-title").value = state.title;
 render();
+scheduleSave();
 showNotice(state.videos.length + "本を読み込みました。");
 }).catch(function(){
 showNotice("JSONを読み込めませんでした。このメーカーで保存したJSONを選んでください。", true);
@@ -1191,6 +1313,11 @@ if(bar) bar.classList.remove("show");
 clone.querySelectorAll(".notice").forEach(function(notice){
 notice.className = "notice"; notice.textContent = "";
 });
+var autosaveEl = clone.querySelector("#autosave-status");
+if(autosaveEl){
+autosaveEl.className = "autosave-status";
+autosaveEl.textContent = "自動保存：オン — 変更はこのブラウザに自動で保存されます";
+}
 clone.querySelector("body").classList.remove("has-selection");
 
 var html = "<!doctype html>\n" + clone.outerHTML;
@@ -1209,6 +1336,15 @@ button.textContent = "単体HTMLで保存";
 
 document.getElementById("list-title").value = state.title;
 render();
+if(!autosaveAvailable){
+setAutosaveStatus("自動保存：この環境では使えません。閉じる前に下の「保存・出力」を使ってください", "off");
+} else if(restoredFromAutosave){
+setAutosaveStatus("前回の続きを自動保存から復元しました" +
+(lastSavedAt? "（最終保存 " + formatSavedTime(lastSavedAt) + "）": "") +
+"— 最初から作り直す場合は「リセット」を開いてください");
+} else {
+setAutosaveStatus("自動保存：オン — 変更はこのブラウザに自動で保存されます");
+}
 })();
 </script>
 </body>
